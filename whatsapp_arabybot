@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# WhatsApp (ArabyBot)
+# Bulk: yes
+
+# Copyright (C) 2026 ArabyBot - License: GNU General Public License v2
+"""Sends Checkmk notifications to WhatsApp through ArabyBot and the official WhatsApp Business API.
+
+Put it in ~/local/share/check_mk/notifications, or install the package. The rule's parameters are written as
+name=value: key, template, language, from, to. The phone is the contact's "Pager address".
+Guide: https://arabybot.com/integrations/checkmk?lang=en
+"""
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API = "https://app.arabybot.com/api/v1"
+SETTINGS = ("key", "template", "language", "from", "to", "api")
+WAITS = (2, 6)  # seconds before the second and the third try
+DEADLINE = 40  # Checkmk stops a script after a minute, so no new try begins after this many seconds
+
+EVENTS = {
+    "ACKNOWLEDGEMENT": "Acknowledged",
+    "FLAPPINGSTART": "Flapping",
+    "FLAPPINGSTOP": "No longer flapping",
+    "DOWNTIMESTART": "Downtime began",
+    "DOWNTIMEEND": "Downtime ended",
+    "DOWNTIMECANCELLED": "Downtime cancelled",
+    "CUSTOM": "Message about",
+    "ALERTHANDLER": "Alert handler",
+}
+
+
+class Refused(Exception):
+    """Another try would end the same way."""
+
+
+class NotNow(Exception):
+    """Another try may work."""
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args):
+        return None  # the send key goes to ArabyBot and nowhere else
+
+
+opener = urllib.request.build_opener(NoRedirects)
+
+
+def value(context, name):
+    text = context.get(name, "").strip()
+
+    return "" if re.match(r"^\$[A-Z_]+\$$", text) else text  # a macro the core did not fill
+
+
+def one_line(text):
+    """WhatsApp refuses line breaks, tabs and long runs of spaces inside a template's variable."""
+    text = re.sub(r"\s*(\\n|[\r\n])+\s*", "; ", text.strip())
+
+    return re.sub(r"\s+", " ", text)
+
+
+def cut(text, longest):
+    return text if len(text) <= longest else text[: longest - 1].rstrip() + "\u2026"
+
+
+def read_settings(context):
+    settings = {}
+    number = 1
+    while "PARAMETER_%d" % number in context:
+        text = context["PARAMETER_%d" % number].strip()
+        name, equals, rest = text.partition("=")
+        name = name.strip().lower()
+        if text.startswith("abk_"):
+            settings["key"] = text
+        elif equals and name in SETTINGS:
+            settings[name] = rest.strip()
+        elif text:
+            raise Refused("parameter %d is not one of key=, template=, language=, from= and to=" % number)
+        number += 1
+
+    if not settings.get("key"):
+        settings["key"] = key_from_file()
+
+    return settings
+
+
+def key_from_file():
+    path = os.path.join(os.environ.get("OMD_ROOT", ""), "etc", "arabybot.key")
+    try:
+        with open(path, encoding="utf-8") as file:
+            key = file.read().strip()
+    except OSError:
+        key = ""
+    if not key:
+        raise Refused("no send key. Add the parameter key=abk_..., or write the key in %s" % path)
+
+    return key
+
+
+def phones(settings, context):
+    found = []
+    for text in (settings.get("to") or value(context, "CONTACTPAGER")).split(","):
+        digits = re.sub(r"\D", "", text)
+        digits = digits[2:] if digits.startswith("00") else digits
+        if digits and len(digits) < 8:
+            raise Refused("%s is not a phone number with its country code, such as 201001234567" % text.strip())
+        if digits and digits not in found:
+            found.append(digits)
+    if not found:
+        contact = value(context, "CONTACTNAME") or "the contact"
+        raise Refused('no phone. Write it in the "Pager address" of %s, with the country code' % contact)
+
+    return found
+
+
+def title(context):
+    kind = value(context, "NOTIFICATIONTYPE").split(" ")[0]
+    service = value(context, "SERVICEDESC") if value(context, "WHAT") == "SERVICE" else ""
+    state = value(context, "SERVICESTATE" if service else "HOSTSTATE")
+    name = value(context, "HOSTNAME") + (": " + service if service else "")
+
+    return " ".join(part for part in (EVENTS.get(kind, state), name) if part)
+
+
+def details(context):
+    parts = []
+    comment, author = value(context, "NOTIFICATIONCOMMENT"), value(context, "NOTIFICATIONAUTHOR")
+    if comment:
+        parts.append("%s: %s" % (author, comment) if author else comment)
+    parts.append(value(context, "SERVICEOUTPUT" if value(context, "WHAT") == "SERVICE" else "HOSTOUTPUT"))
+    parts.append(value(context, "SHORTDATETIME"))
+
+    return one_line("; ".join(part for part in parts if part)) or "-"
+
+
+def summary(contexts):
+    """One message for a bulk: how many, then each in a few words until the message is full."""
+    hosts = len({value(context, "HOSTNAME") for context in contexts})
+    lines, length = [], 0
+    for context in contexts:
+        output = value(context, "SERVICEOUTPUT" if value(context, "WHAT") == "SERVICE" else "HOSTOUTPUT")
+        line = cut(one_line(title(context) + (" (%s)" % cut(one_line(output), 70) if output else "")), 160)
+        if length + len(line) > 540:
+            lines.append("and %d more" % (len(contexts) - len(lines)))
+            break
+        lines.append(line)
+        length += len(line) + 2
+
+    return "%d notifications from %s" % (len(contexts), "one host" if hosts == 1 else "%d hosts" % hosts), "; ".join(lines)
+
+
+def message(settings, contexts, phone):
+    head, body = (title(contexts[0]), details(contexts[0])) if len(contexts) == 1 else summary(contexts)
+    head = one_line(head)
+    # The same notification always has the same reference, and ArabyBot sends a reference once however often it is asked.
+    when = [context.get("MICROTIME") or value(context, "LONGDATETIME") for context in contexts]
+    told = [phone, head, body, *when]
+    data = {"to": phone, "reference": "checkmk-" + hashlib.sha256("\n".join(told).encode()).hexdigest()[:32]}
+    if settings.get("from"):
+        data["from"] = re.sub(r"\D", "", settings["from"])
+    if settings.get("template"):
+        data["template"] = settings["template"]
+        data["language"] = settings.get("language") or "en"
+        data["variables"] = [cut(head, 120), cut(body, 600)]
+    else:
+        data["text"] = cut(head + "\n\n" + body, 4000)
+
+    return data
+
+
+def post(settings, data):
+    url = (settings.get("api") or API).rstrip("/") + "/messages/" + ("template" if "template" in data else "text")
+    headers = {"Authorization": "Bearer " + settings["key"], "Content-Type": "application/json", "User-Agent": "arabybot-checkmk/1.0"}
+    try:
+        with opener.open(urllib.request.Request(url, json.dumps(data).encode(), headers), timeout=12) as answer:
+            # 202: WhatsApp did not confirm in time. The message may have arrived, so it must not go again.
+            return "sent" if answer.status == 200 else "handed over, not confirmed yet"
+    except urllib.error.HTTPError as error:
+        try:
+            answer = json.loads(error.read().decode())
+            reason = "%s: %s" % (answer["error_code"], answer["message_en"])
+        except (ValueError, KeyError, TypeError, OSError):
+            reason = "HTTP %d" % error.code
+        raise (NotNow if error.code == 429 or error.code >= 500 else Refused)(reason)
+    except (OSError, http.client.HTTPException) as error:
+        raise NotNow("no answer from ArabyBot (%s)" % getattr(error, "reason", error))
+
+
+def send(settings, data, started):
+    for wait in (*WAITS, None):
+        try:
+            return post(settings, data)
+        except NotNow:
+            if wait is None or time.time() - started + wait > DEADLINE:
+                raise
+            time.sleep(wait)
+
+
+def from_environment():
+    return {name[len("NOTIFY_"):]: text for name, text in os.environ.items() if name.startswith("NOTIFY_")}
+
+
+def from_bulk(lines):
+    """Blocks of NAME=value: the rule's parameters, then one block for each notification."""
+    blocks = [{}]
+    for line in lines:
+        line = line.rstrip("\n")
+        if not line:
+            blocks.append({})
+        elif "=" in line:
+            name, _, text = line.partition("=")
+            blocks[-1][name] = text.replace("\x01", "\n")
+
+    return blocks[0], [block for block in blocks[1:] if block]
+
+
+def main():
+    started = time.time()
+    if sys.argv[1:2] == ["--bulk"]:
+        parameters, contexts = from_bulk(sys.stdin)
+        if not contexts:
+            return 0
+    else:
+        parameters = from_environment()
+        contexts = [parameters]
+
+    code = 0
+    try:
+        settings = read_settings(parameters)
+        to = phones(settings, contexts[0])
+    except Refused as error:
+        print("ArabyBot: %s" % error)
+        return 2
+    for phone in to:
+        shown = phone[:4] + "..." + phone[-3:]
+        try:
+            print("WhatsApp to %s: %s" % (shown, send(settings, message(settings, contexts, phone), started)))
+        except Refused as error:
+            print("WhatsApp to %s failed. ArabyBot: %s" % (shown, error))
+            code = code or 2
+        except NotNow as error:
+            print("WhatsApp to %s failed for now. ArabyBot: %s" % (shown, error))
+            code = 1  # Checkmk's notification spooler tries again; who already got the message will not get it twice
+
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

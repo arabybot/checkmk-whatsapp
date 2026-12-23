@@ -1,0 +1,37 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  script:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.9', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python3 tests/test_script.py
+
+  checkmk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['check-mk-raw:2.3.0-latest', 'check-mk-raw:2.4.0-latest', 'check-mk-community:2.5.0-latest']
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 mkp.py
+      - run: docker pull -q "checkmk/${{ matrix.image }}"
+      - run: python3 tests/e2e.py "checkmk/${{ matrix.image }}" dist/*.mkp
+      - if: failure()
+        run: docker logs --tail 40 cmk
