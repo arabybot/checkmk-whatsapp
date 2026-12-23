@@ -56,7 +56,7 @@ def docker(*words, stdin=None, check=True):
 
 
 def site(command, stdin=None, check=True):
-    return docker("exec", "-i", "-u", "cmk", "cmk", "bash", "-lc", command, stdin=stdin, check=check)
+    return docker("exec", "-i", "-u", "cmk", "cmk", "bash", "-lc", "cd && " + command, stdin=stdin, check=check)
 
 
 def until(what, ready, seconds=150):
