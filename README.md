@@ -24,7 +24,7 @@ What arrives:
 > Details: {{2}}
 > Sent by your monitoring system.
 
-**3. Install the package.** Download `whatsapp_arabybot-….mkp` from the [releases](https://github.com/arabybot/checkmk-whatsapp/releases/latest), then as the site user:
+**3. Install the package.** Download `whatsapp_arabybot-….mkp` from the [Checkmk Exchange](https://exchange.checkmk.com/p/whatsapp-arabybot) or the [releases](https://github.com/arabybot/checkmk-whatsapp/releases/latest), then as the site user:
 
 ```
 mkp add whatsapp_arabybot-1.0.0.mkp
