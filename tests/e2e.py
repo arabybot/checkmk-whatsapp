@@ -98,7 +98,7 @@ assert first == again, "the second try is not the same message"
 path, key, body = first
 assert path == "/api/v1/messages/template" and key == "Bearer abk_test", first
 assert body["to"] == "201001234567" and body["template"] == "server_alert" and body["language"] == "en", body
-assert body["variables"][0] in ("CRIT web1: Shop", "CRITICAL web1: Shop"), body
+assert body["variables"][0] == "CRITICAL web1: Shop", body
 assert body["variables"][1].startswith("CRIT - the shop does not answer; 20"), body
 assert recovery[2]["variables"][0] == "OK web1: Shop" and recovery[2]["reference"] != body["reference"], recovery
 log = site("cat var/log/notify.log")

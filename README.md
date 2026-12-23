@@ -11,7 +11,7 @@ A notification method that sends Checkmk problems and recoveries to WhatsApp fro
 
 What arrives:
 
-> Server alert: CRIT web1: Shop
+> Server alert: CRITICAL web1: Shop
 > Details: CRIT - the shop does not answer; 2026-12-23 09:10:00
 
 ## Set it up
